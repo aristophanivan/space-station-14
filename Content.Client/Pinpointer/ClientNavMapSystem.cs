@@ -13,6 +13,8 @@ public sealed partial class ClientNavMapSystem : NavMapSystem
         Dictionary<NetEntity, NavMapBeacon> beacons;
         Dictionary<NetEntity, NavMapRegionProperties> regions;
 
+        var chunksModified = false;
+
         switch (args.Current)
         {
             case NavMapDeltaState delta:
@@ -24,7 +26,10 @@ public sealed partial class ClientNavMapSystem : NavMapSystem
                 foreach (var index in component.Chunks.Keys)
                 {
                     if (!delta.AllChunks!.Contains(index))
+                    {
                         component.Chunks.Remove(index);
+                        chunksModified = true;
+                    }
                 }
 
                 break;
@@ -38,7 +43,10 @@ public sealed partial class ClientNavMapSystem : NavMapSystem
                 foreach (var index in component.Chunks.Keys)
                 {
                     if (!state.Chunks.ContainsKey(index))
+                    {
                         component.Chunks.Remove(index);
+                        chunksModified = true;
+                    }
                 }
 
                 break;
@@ -77,6 +85,9 @@ public sealed partial class ClientNavMapSystem : NavMapSystem
             RemoveNavMapRegion(uid, component, regionOwnerRemoved);
 
         // Modify chunks
+        if (modifiedChunks.Count > 0)
+            chunksModified = true;
+
         foreach (var (origin, chunk) in modifiedChunks)
         {
             var newChunk = new NavMapChunk(origin);
@@ -93,6 +104,9 @@ public sealed partial class ClientNavMapSystem : NavMapSystem
                     component.QueuedRegionsToFlood.Enqueue(affectedOwner);
             }
         }
+
+        if (chunksModified)
+            component.ChunkRevision++;
 
         // Refresh beacons
         component.Beacons.Clear();

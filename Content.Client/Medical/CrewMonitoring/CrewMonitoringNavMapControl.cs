@@ -56,25 +56,26 @@ public sealed partial class CrewMonitoringNavMapControl : NavMapControl
             return;
         }
 
-        foreach ((var netEntity, var blip) in TrackedEntities)
+        if (Focus is { } focus && TrackedEntities.TryGetValue(focus, out var blip))
         {
-            if (netEntity != Focus)
-                continue;
-
-            if (!LocalizedNames.TryGetValue(netEntity, out var name))
+            if (!LocalizedNames.TryGetValue(focus, out var name))
                 name = Loc.GetString("navmap-unknown-entity");
 
             var message = name + "\n" + Loc.GetString("navmap-location",
                 ("x", MathF.Round(blip.Coordinates.X)),
                 ("y", MathF.Round(blip.Coordinates.Y)));
 
-            _trackedEntityLabel.Text = message;
-            _trackedEntityPanel.Visible = true;
+            if (_trackedEntityLabel.Text != message)
+                _trackedEntityLabel.Text = message;
 
+            _trackedEntityPanel.Visible = true;
             return;
         }
 
-        _trackedEntityLabel.Text = string.Empty;
-        _trackedEntityPanel.Visible = false;
+        if (_trackedEntityPanel.Visible)
+        {
+            _trackedEntityLabel.Text = string.Empty;
+            _trackedEntityPanel.Visible = false;
+        }
     }
 }

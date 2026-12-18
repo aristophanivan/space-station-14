@@ -1,5 +1,4 @@
 using System.Diagnostics.CodeAnalysis;
-using System.Linq;
 using System.Numerics;
 using Content.Client.Pinpointer.UI;
 using Content.Client.Stylesheets;
@@ -25,6 +24,19 @@ namespace Content.Client.Medical.CrewMonitoring;
 [GenerateTypedNameReferences]
 public sealed partial class CrewMonitoringWindow : FancyWindow
 {
+    private static readonly ResPath MonitoringRsiPath = new("Interface/Alerts/human_crew_monitoring.rsi");
+    private static readonly SpriteSpecifier.Rsi AliveSprite = new(MonitoringRsiPath, "alive");
+    private static readonly SpriteSpecifier.Rsi DeadSprite = new(MonitoringRsiPath, "dead");
+    private static readonly SpriteSpecifier.Rsi CriticalSprite = new(MonitoringRsiPath, "critical");
+    private static readonly SpriteSpecifier.Rsi[] HealthSprites =
+    [
+        new(MonitoringRsiPath, "health0"),
+        new(MonitoringRsiPath, "health1"),
+        new(MonitoringRsiPath, "health2"),
+        new(MonitoringRsiPath, "health3"),
+        new(MonitoringRsiPath, "health4"),
+    ];
+
     [Dependency] private IEntityManager _entManager = default!;
     [Dependency] private IPrototypeManager _prototypeManager = default!;
     private readonly SharedTransformSystem _transformSystem;
@@ -33,6 +45,38 @@ public sealed partial class CrewMonitoringWindow : FancyWindow
     private NetEntity? _trackedEntity;
     private bool _tryToScrollToListFocus;
     private Texture? _blipTexture;
+
+    private readonly Dictionary<NetEntity, SuitSensorStatus> _uniqueSensorsMap = new();
+    private readonly List<SuitSensorStatus> _orderedSensors = new();
+    private readonly HashSet<string> _departmentSet = new();
+    private readonly List<DepartmentPrototype> _sortableDeparts = new();
+    private readonly List<string> _otherDeparts = new();
+    private readonly List<string> _departmentOrder = new();
+    private readonly HashSet<NetEntity> _assignedSensorUids = new();
+    private readonly List<(JobPrototype? Job, SuitSensorStatus Entry)> _entriesSort = new();
+    private readonly List<Control> _desiredChildren = new();
+
+    private readonly Dictionary<(string Department, NetEntity SuitSensorUid), CrewMonitoringRow> _rowPool = new();
+    private readonly Dictionary<string, RichTextLabel> _departmentLabelPool = new();
+    private readonly List<Control> _spacerPool = new();
+    private RichTextLabel? _noDepartmentLabel;
+
+    private sealed class CrewMonitoringRow
+    {
+        public required CrewMonitoringButton Button;
+        public required TextureRect CoordsIndicator;
+        public required AnimatedTextureRect StatusIcon;
+        public required Label NameLabel;
+        public required TextureRect JobIcon;
+        public required Label JobLabel;
+
+        public bool HasCoords;
+        public SpriteSpecifier.Rsi? LastStatusSprite;
+        public string? LastJobIcon;
+        public string? LastName;
+        public string? LastJob;
+        public bool IsPositive;
+    }
 
     public CrewMonitoringWindow()
     {
@@ -51,7 +95,6 @@ public sealed partial class CrewMonitoringWindow : FancyWindow
 
         if (_entManager.TryGetComponent<TransformComponent>(mapUid, out var xform))
             NavMap.MapUid = xform.GridUid;
-
         else
             NavMap.Visible = false;
 
@@ -70,11 +113,15 @@ public sealed partial class CrewMonitoringWindow : FancyWindow
 
     public void ShowSensors(List<SuitSensorStatus> sensors, EntityUid monitor, NetEntity? stationUid, EntityCoordinates? monitorCoords)
     {
-        ClearOutDatedData();
+        NavMap.TrackedCoordinates.Clear();
+        NavMap.TrackedEntities.Clear();
+        NavMap.LocalizedNames.Clear();
 
         // No server label
         if (sensors.Count == 0)
         {
+            if (SensorsTable.ChildCount > 0)
+                SensorsTable.RemoveAllChildren();
             NoServerLabel.Visible = true;
             return;
         }
@@ -82,12 +129,11 @@ public sealed partial class CrewMonitoringWindow : FancyWindow
         NoServerLabel.Visible = false;
 
         // Collect one status per user, using the sensor with the most data available.
-        Dictionary<NetEntity, SuitSensorStatus> uniqueSensorsMap = new();
+        _uniqueSensorsMap.Clear();
         foreach (var sensor in sensors)
         {
-            if (uniqueSensorsMap.TryGetValue(sensor.OwnerUid, out var existingSensor))
+            if (_uniqueSensorsMap.TryGetValue(sensor.OwnerUid, out var existingSensor))
             {
-                // Skip if we already have a sensor with more data for this mob.
                 if (existingSensor.Coordinates != null && sensor.Coordinates == null)
                     continue;
 
@@ -95,15 +141,24 @@ public sealed partial class CrewMonitoringWindow : FancyWindow
                     continue;
             }
 
-            uniqueSensorsMap[sensor.OwnerUid] = sensor;
+            _uniqueSensorsMap[sensor.OwnerUid] = sensor;
         }
-        var uniqueSensors = uniqueSensorsMap.Values.ToList();
 
-        // Order sensor data
-        // TODO too much evil LINQ going on here
-        var orderedSensors = uniqueSensors.OrderBy(n => n.Name).ThenBy(j => j.Job);
-        var assignedSensors = new HashSet<SuitSensorStatus>();
-        var departments = uniqueSensors.SelectMany(d => d.JobDepartments).Distinct();
+        _orderedSensors.Clear();
+        _departmentSet.Clear();
+        foreach (var sensor in _uniqueSensorsMap.Values)
+        {
+            _orderedSensors.Add(sensor);
+            foreach (var dept in sensor.JobDepartments)
+                _departmentSet.Add(dept);
+        }
+
+        _orderedSensors.Sort(static (a, b) =>
+        {
+            var cmp = string.Compare(a.Name, b.Name, StringComparison.Ordinal);
+            return cmp != 0 ? cmp : string.Compare(a.Job, b.Job, StringComparison.Ordinal);
+        });
+
         var station = _entManager.GetEntity(stationUid);
         ProtoId<JobWeightPrototype>? weights = null;
         if (station is { } stationEntity &&
@@ -115,77 +170,82 @@ public sealed partial class CrewMonitoringWindow : FancyWindow
         JobUIComparer.TryCreate(_prototypeManager, weights, out var jobComparer);
 
         // Sort departments by prototype weight.
-        var sortableDeparts = new List<DepartmentPrototype>();
-        var otherDeparts = new List<string>();
-        foreach (var department in departments)
+        _sortableDeparts.Clear();
+        _otherDeparts.Clear();
+        foreach (var department in _departmentSet)
         {
             if (_prototypeManager.TryIndex<DepartmentPrototype>(department, out var proto))
-                sortableDeparts.Add(proto);
+                _sortableDeparts.Add(proto);
             else
-                otherDeparts.Add(department);
+                _otherDeparts.Add(department);
         }
-        sortableDeparts.Sort(DepartmentUIComparer.Instance);
-        departments = [.. sortableDeparts.Select(x => x.ID), .. otherDeparts.OrderBy(x => x)];
+        _sortableDeparts.Sort(DepartmentUIComparer.Instance);
+        _otherDeparts.Sort(StringComparer.Ordinal);
+
+        _departmentOrder.Clear();
+        foreach (var proto in _sortableDeparts)
+            _departmentOrder.Add(proto.ID);
+        foreach (var other in _otherDeparts)
+            _departmentOrder.Add(other);
+
+        _assignedSensorUids.Clear();
+        _desiredChildren.Clear();
+        var spacerIndex = 0;
+        var searchFilter = SearchLineEdit.Text;
+        var hasFilter = !string.IsNullOrEmpty(searchFilter);
 
         // Create department labels and populate lists
-        foreach (var department in departments)
+        foreach (var department in _departmentOrder)
         {
-            var departmentSensors = orderedSensors.Where(d => d.JobDepartments.Contains(department)).ToArray();
-
-            if (departmentSensors.Length == 0)
-                continue;
-
-            foreach (var sensor in departmentSensors)
-                assignedSensors.Add(sensor);
-
-            if (SensorsTable.ChildCount > 0)
+            _entriesSort.Clear();
+            foreach (var sensor in _orderedSensors)
             {
-                var spacer = new Control()
-                {
-                    SetHeight = 20,
-                };
+                if (!sensor.JobDepartments.Contains(department))
+                    continue;
 
-                SensorsTable.AddChild(spacer);
+                _assignedSensorUids.Add(sensor.SuitSensorUid);
+                JobPrototype? job = null;
+                if (sensor.JobProto is { } jobProto)
+                    _prototypeManager.TryIndex(jobProto, out job);
+
+                _entriesSort.Add((job, sensor));
             }
 
-            var deparmentLabel = new RichTextLabel()
-            {
-                Margin = new Thickness(10, 0),
-                HorizontalExpand = true,
-            };
+            if (_entriesSort.Count == 0)
+                continue;
 
-            deparmentLabel.SetMessage(department);
-            deparmentLabel.StyleClasses.Add("font-large");
+            if (_desiredChildren.Count > 0)
+                _desiredChildren.Add(GetOrCreateSpacer(spacerIndex++));
 
-            SensorsTable.AddChild(deparmentLabel);
-
-            PopulateDepartmentList(departmentSensors, jobComparer);
+            _desiredChildren.Add(GetOrCreateDepartmentLabel(department));
+            PopulateDepartmentList(department, jobComparer, searchFilter, hasFilter);
         }
 
         // Account for any non-station users
-        var remainingSensors = orderedSensors.Except(assignedSensors);
-
-        if (remainingSensors.Any())
+        _entriesSort.Clear();
+        foreach (var sensor in _orderedSensors)
         {
-            var spacer = new Control()
-            {
-                SetHeight = 20,
-            };
+            if (_assignedSensorUids.Contains(sensor.SuitSensorUid))
+                continue;
 
-            SensorsTable.AddChild(spacer);
+            JobPrototype? job = null;
+            if (sensor.JobProto is { } jobProto)
+                _prototypeManager.TryIndex(jobProto, out job);
 
-            var deparmentLabel = new RichTextLabel()
-            {
-                Margin = new Thickness(10, 0),
-                HorizontalExpand = true,
-            };
-
-            deparmentLabel.SetMessage(Loc.GetString("crew-monitoring-ui-no-department-label"));
-
-            SensorsTable.AddChild(deparmentLabel);
-
-            PopulateDepartmentList(remainingSensors, jobComparer);
+            _entriesSort.Add((job, sensor));
         }
+
+        if (_entriesSort.Count > 0)
+        {
+            if (_desiredChildren.Count > 0)
+                _desiredChildren.Add(GetOrCreateSpacer(spacerIndex++));
+
+            _noDepartmentLabel ??= CreateDepartmentLabel(Loc.GetString("crew-monitoring-ui-no-department-label"), largeFont: false);
+            _desiredChildren.Add(_noDepartmentLabel);
+            PopulateDepartmentList(string.Empty, jobComparer, searchFilter, hasFilter);
+        }
+
+        SyncTableChildren();
 
         // Show monitor on nav map
         if (monitorCoords != null && _blipTexture != null)
@@ -194,158 +254,277 @@ public sealed partial class CrewMonitoringWindow : FancyWindow
         }
     }
 
-    private void PopulateDepartmentList(IEnumerable<SuitSensorStatus> departmentSensors, JobUIComparer? comparer)
+    private void SyncTableChildren()
     {
-        var entriesSort = new List<(JobPrototype? job, SuitSensorStatus entry)>();
-        foreach (var a in departmentSensors)
+        if (SensorsTable.ChildCount == _desiredChildren.Count)
         {
-            JobPrototype? job = null;
-            if (a.JobProto is { } jobProto)
-                _prototypeManager.TryIndex(jobProto, out job);
+            var identical = true;
+            for (var i = 0; i < _desiredChildren.Count; i++)
+            {
+                if (SensorsTable.GetChild(i) != _desiredChildren[i])
+                {
+                    identical = false;
+                    break;
+                }
+            }
 
-            entriesSort.Add((job, a));
+            if (identical)
+                return;
         }
 
+        SensorsTable.RemoveAllChildren();
+        foreach (var ctrl in _desiredChildren)
+        {
+            if (ctrl.Parent != null)
+                ctrl.Orphan();
+            SensorsTable.AddChild(ctrl);
+        }
+    }
+
+    private Control GetOrCreateSpacer(int index)
+    {
+        while (_spacerPool.Count <= index)
+        {
+            _spacerPool.Add(new Control { SetHeight = 20 });
+        }
+
+        return _spacerPool[index];
+    }
+
+    private RichTextLabel GetOrCreateDepartmentLabel(string department)
+    {
+        if (_departmentLabelPool.TryGetValue(department, out var label))
+            return label;
+
+        label = CreateDepartmentLabel(department, largeFont: true);
+        _departmentLabelPool[department] = label;
+        return label;
+    }
+
+    private static RichTextLabel CreateDepartmentLabel(string text, bool largeFont)
+    {
+        var label = new RichTextLabel
+        {
+            Margin = new Thickness(10, 0),
+            HorizontalExpand = true,
+        };
+        label.SetMessage(text);
+        if (largeFont)
+            label.StyleClasses.Add("font-large");
+        return label;
+    }
+
+    private CrewMonitoringRow GetOrCreateRow(string department, NetEntity suitSensorUid)
+    {
+        var key = (department, suitSensorUid);
+        if (_rowPool.TryGetValue(key, out var existing))
+            return existing;
+
+        var sensorButton = new CrewMonitoringButton
+        {
+            SuitSensorUid = suitSensorUid,
+            Department = department,
+            HorizontalExpand = true,
+        };
+
+        var mainContainer = new BoxContainer
+        {
+            Orientation = LayoutOrientation.Horizontal,
+            HorizontalExpand = true,
+        };
+        sensorButton.AddChild(mainContainer);
+
+        var statusContainer = new BoxContainer
+        {
+            SizeFlagsStretchRatio = 1.25f,
+            Orientation = LayoutOrientation.Horizontal,
+            HorizontalExpand = true,
+        };
+        mainContainer.AddChild(statusContainer);
+
+        var suitCoordsIndicator = new TextureRect
+        {
+            Texture = _blipTexture,
+            TextureScale = new Vector2(0.25f, 0.25f),
+            Modulate = Color.DarkRed,
+            HorizontalAlignment = HAlignment.Center,
+            VerticalAlignment = VAlignment.Center,
+        };
+        statusContainer.AddChild(suitCoordsIndicator);
+
+        var statusIcon = new AnimatedTextureRect
+        {
+            HorizontalAlignment = HAlignment.Center,
+            VerticalAlignment = VAlignment.Center,
+            Margin = new Thickness(0, 1, 3, 0),
+        };
+        statusIcon.DisplayRect.TextureScale = new Vector2(2f, 2f);
+        statusContainer.AddChild(statusIcon);
+
+        var nameLabel = new Label
+        {
+            HorizontalExpand = true,
+            ClipText = true,
+        };
+        statusContainer.AddChild(nameLabel);
+
+        var jobContainer = new BoxContainer
+        {
+            Orientation = LayoutOrientation.Horizontal,
+            HorizontalExpand = true,
+        };
+        mainContainer.AddChild(jobContainer);
+
+        var jobIcon = new TextureRect
+        {
+            TextureScale = new Vector2(2f, 2f),
+            VerticalAlignment = VAlignment.Center,
+            Margin = new Thickness(5, 0, 5, 0),
+            Visible = false,
+        };
+        jobContainer.AddChild(jobIcon);
+
+        var jobLabel = new Label
+        {
+            HorizontalExpand = true,
+            ClipText = true,
+        };
+        jobContainer.AddChild(jobLabel);
+
+        var row = new CrewMonitoringRow
+        {
+            Button = sensorButton,
+            CoordsIndicator = suitCoordsIndicator,
+            StatusIcon = statusIcon,
+            NameLabel = nameLabel,
+            JobIcon = jobIcon,
+            JobLabel = jobLabel,
+        };
+
+        sensorButton.OnButtonUp += _ => OnSensorButtonPressed(sensorButton);
+        _rowPool[key] = row;
+        return row;
+    }
+
+    private void OnSensorButtonPressed(CrewMonitoringButton sensorButton)
+    {
+        if (sensorButton.Coordinates is not { } coords)
+            return;
+
+        var prevTrackedEntity = _trackedEntity;
+        if (_trackedEntity == sensorButton.SuitSensorUid)
+        {
+            _trackedEntity = null;
+        }
+        else
+        {
+            _trackedEntity = sensorButton.SuitSensorUid;
+            NavMap.CenterToCoordinates(coords);
+        }
+
+        NavMap.Focus = _trackedEntity;
+        UpdateSensorsTable(_trackedEntity, prevTrackedEntity);
+    }
+
+    private static SpriteSpecifier.Rsi GetStatusSprite(in SuitSensorStatus sensor)
+    {
+        if (!sensor.IsAlive)
+            return DeadSprite;
+
+        if (sensor.IconIndex is { } idx)
+        {
+            if (idx >= 5)
+                return CriticalSprite;
+
+            if (idx >= 0 && idx < HealthSprites.Length)
+                return HealthSprites[idx];
+        }
+
+        return AliveSprite;
+    }
+
+    private void PopulateDepartmentList(string department, JobUIComparer? comparer, string searchFilter, bool hasFilter)
+    {
         if (comparer != null)
         {
-            entriesSort.Sort((a, b) =>
+            _entriesSort.Sort((a, b) =>
             {
-                var cmp = comparer.Compare(a.job, b.job);
-                return cmp != 0 ? cmp : string.Compare(a.entry.Name, b.entry.Name, StringComparison.CurrentCultureIgnoreCase);
+                var cmp = comparer.Compare(a.Job, b.Job);
+                return cmp != 0 ? cmp : string.Compare(a.Entry.Name, b.Entry.Name, StringComparison.CurrentCultureIgnoreCase);
             });
         }
 
-        var sensors = entriesSort.Select(x => x.entry).ToArray();
-
-        // Populate roles in departments
-        foreach (var sensor in sensors)
+        for (var i = 0; i < _entriesSort.Count; i++)
         {
-            if (!string.IsNullOrEmpty(SearchLineEdit.Text)
-                && !sensor.Name.Contains(SearchLineEdit.Text, StringComparison.CurrentCultureIgnoreCase)
-                && !sensor.Job.Contains(SearchLineEdit.Text, StringComparison.CurrentCultureIgnoreCase))
+            var sensor = _entriesSort[i].Entry;
+            if (hasFilter
+                && !sensor.Name.Contains(searchFilter, StringComparison.CurrentCultureIgnoreCase)
+                && !sensor.Job.Contains(searchFilter, StringComparison.CurrentCultureIgnoreCase))
                 continue;
 
             var coordinates = _entManager.GetCoordinates(sensor.Coordinates);
-
-            // Add a button that will hold a username and other details
             NavMap.LocalizedNames.TryAdd(sensor.SuitSensorUid, sensor.Name + ", " + sensor.Job);
 
-            var sensorButton = new CrewMonitoringButton()
+            var row = GetOrCreateRow(department, sensor.SuitSensorUid);
+            var hasCoords = coordinates != null;
+
+            row.Button.Coordinates = coordinates;
+            row.Button.Disabled = !hasCoords;
+
+            var shouldBePositive = sensor.SuitSensorUid == _trackedEntity;
+            if (row.IsPositive != shouldBePositive)
             {
-                SuitSensorUid = sensor.SuitSensorUid,
-                Coordinates = coordinates,
-                Disabled = (coordinates == null),
-                HorizontalExpand = true,
-            };
-
-            if (sensor.SuitSensorUid == _trackedEntity)
-                sensorButton.AddStyleClass(StyleClass.Positive);
-
-            SensorsTable.AddChild(sensorButton);
-
-            // Primary container to hold the button UI elements
-            var mainContainer = new BoxContainer()
-            {
-                Orientation = LayoutOrientation.Horizontal,
-                HorizontalExpand = true,
-            };
-
-            sensorButton.AddChild(mainContainer);
-
-            // User status container
-            var statusContainer = new BoxContainer()
-            {
-                SizeFlagsStretchRatio = 1.25f,
-                Orientation = LayoutOrientation.Horizontal,
-                HorizontalExpand = true,
-            };
-
-            mainContainer.AddChild(statusContainer);
-
-            // Suit coords indicator
-            var suitCoordsIndicator = new TextureRect()
-            {
-                Texture = _blipTexture,
-                TextureScale = new Vector2(0.25f, 0.25f),
-                Modulate = coordinates != null ? Color.LimeGreen : Color.DarkRed,
-                HorizontalAlignment = HAlignment.Center,
-                VerticalAlignment = VAlignment.Center,
-            };
-
-            statusContainer.AddChild(suitCoordsIndicator);
-
-            // Specify texture for the user status icon
-            var specifier = new SpriteSpecifier.Rsi(new ResPath("Interface/Alerts/human_crew_monitoring.rsi"), "alive");
-
-            if (!sensor.IsAlive)
-            {
-                specifier = new SpriteSpecifier.Rsi(new ResPath("Interface/Alerts/human_crew_monitoring.rsi"), "dead");
-            }
-
-            else if (sensor.IconIndex != null)
-            {
-                if (sensor.IconIndex >= 5)
-                    specifier = new SpriteSpecifier.Rsi(new ResPath("Interface/Alerts/human_crew_monitoring.rsi"), "critical");
-
+                row.IsPositive = shouldBePositive;
+                if (shouldBePositive)
+                    row.Button.AddStyleClass(StyleClass.Positive);
                 else
-                    specifier = new SpriteSpecifier.Rsi(new ResPath("Interface/Alerts/human_crew_monitoring.rsi"), "health" + sensor.IconIndex);
+                    row.Button.RemoveStyleClass(StyleClass.Positive);
             }
 
-            // Status icon
-            var statusIcon = new AnimatedTextureRect
+            if (row.CoordsIndicator.Texture != _blipTexture)
+                row.CoordsIndicator.Texture = _blipTexture;
+
+            if (row.HasCoords != hasCoords)
             {
-                HorizontalAlignment = HAlignment.Center,
-                VerticalAlignment = VAlignment.Center,
-                Margin = new Thickness(0, 1, 3, 0),
-            };
+                row.HasCoords = hasCoords;
+                row.CoordsIndicator.Modulate = hasCoords ? Color.LimeGreen : Color.DarkRed;
+            }
 
-            statusIcon.SetFromSpriteSpecifier(specifier);
-            statusIcon.DisplayRect.TextureScale = new Vector2(2f, 2f);
-
-            statusContainer.AddChild(statusIcon);
-
-            // User name
-            var nameLabel = new Label()
+            var statusSprite = GetStatusSprite(sensor);
+            if (!ReferenceEquals(row.LastStatusSprite, statusSprite))
             {
-                Text = sensor.Name,
-                HorizontalExpand = true,
-                ClipText = true,
-            };
+                row.LastStatusSprite = statusSprite;
+                row.StatusIcon.SetFromSpriteSpecifier(statusSprite);
+                row.StatusIcon.DisplayRect.TextureScale = new Vector2(2f, 2f);
+            }
 
-            statusContainer.AddChild(nameLabel);
-
-            // User job container
-            var jobContainer = new BoxContainer()
+            if (row.LastName != sensor.Name)
             {
-                Orientation = LayoutOrientation.Horizontal,
-                HorizontalExpand = true,
-            };
+                row.LastName = sensor.Name;
+                row.NameLabel.Text = sensor.Name;
+            }
 
-            mainContainer.AddChild(jobContainer);
-
-            // Job icon
-            if (_prototypeManager.TryIndex<JobIconPrototype>(sensor.JobIcon, out var proto))
+            if (row.LastJobIcon != sensor.JobIcon)
             {
-                var jobIcon = new TextureRect()
+                row.LastJobIcon = sensor.JobIcon;
+                if (_prototypeManager.TryIndex<JobIconPrototype>(sensor.JobIcon, out var proto))
                 {
-                    TextureScale = new Vector2(2f, 2f),
-                    VerticalAlignment = VAlignment.Center,
-                    Texture = _spriteSystem.Frame0(proto.Icon),
-                    Margin = new Thickness(5, 0, 5, 0),
-                };
-
-                jobContainer.AddChild(jobIcon);
+                    row.JobIcon.Texture = _spriteSystem.Frame0(proto.Icon);
+                    row.JobIcon.Visible = true;
+                }
+                else
+                {
+                    row.JobIcon.Visible = false;
+                }
             }
 
-            // Job name
-            var jobLabel = new Label()
+            if (row.LastJob != sensor.Job)
             {
-                Text = sensor.Job,
-                HorizontalExpand = true,
-                ClipText = true,
-            };
+                row.LastJob = sensor.Job;
+                row.JobLabel.Text = sensor.Job;
+            }
 
-            jobContainer.AddChild(jobLabel);
+            _desiredChildren.Add(row.Button);
 
             // Add user coordinates to the navmap
             if (coordinates != null && NavMap.Visible && _blipTexture != null)
@@ -358,27 +537,6 @@ public sealed partial class CrewMonitoringWindow : FancyWindow
                     sensor.SuitSensorUid == _trackedEntity));
 
                 NavMap.Focus = _trackedEntity;
-
-                // On button up
-                sensorButton.OnButtonUp += args =>
-                {
-                    var prevTrackedEntity = _trackedEntity;
-
-                    if (_trackedEntity == sensor.SuitSensorUid)
-                    {
-                        _trackedEntity = null;
-                    }
-
-                    else
-                    {
-                        _trackedEntity = sensor.SuitSensorUid;
-                        NavMap.CenterToCoordinates(coordinates.Value);
-                    }
-
-                    NavMap.Focus = _trackedEntity;
-
-                    UpdateSensorsTable(_trackedEntity, prevTrackedEntity);
-                };
             }
         }
     }
@@ -401,18 +559,23 @@ public sealed partial class CrewMonitoringWindow : FancyWindow
     {
         foreach (var sensor in SensorsTable.Children)
         {
-            if (sensor is not CrewMonitoringButton)
+            if (sensor is not CrewMonitoringButton castSensor)
                 continue;
 
-            var castSensor = (CrewMonitoringButton) sensor;
-
             if (castSensor.SuitSensorUid == prevTrackedEntity)
+            {
                 castSensor.RemoveStyleClass(StyleClass.Positive);
-
+                if (_rowPool.TryGetValue((castSensor.Department, castSensor.SuitSensorUid), out var prevRow))
+                    prevRow.IsPositive = false;
+            }
             else if (castSensor.SuitSensorUid == currTrackedEntity)
+            {
                 castSensor.AddStyleClass(StyleClass.Positive);
+                if (_rowPool.TryGetValue((castSensor.Department, castSensor.SuitSensorUid), out var currRow))
+                    currRow.IsPositive = true;
+            }
 
-            if (castSensor?.Coordinates == null)
+            if (castSensor.Coordinates == null)
                 continue;
 
             if (NavMap.TrackedEntities.TryGetValue(castSensor.SuitSensorUid, out var data))
@@ -451,8 +614,7 @@ public sealed partial class CrewMonitoringWindow : FancyWindow
 
         foreach (var sensor in SensorsTable.Children)
         {
-            if (sensor is CrewMonitoringButton &&
-                ((CrewMonitoringButton) sensor).SuitSensorUid == _trackedEntity)
+            if (sensor is CrewMonitoringButton button && button.SuitSensorUid == _trackedEntity)
                 return true;
 
             nextScrollPosition += sensor.Height;
@@ -464,38 +626,21 @@ public sealed partial class CrewMonitoringWindow : FancyWindow
         return false;
     }
 
-    /// <summary>
-    /// Converts the input coordinates to an EntityCoordinates which are in
-    /// reference to the grid that the map is displaying. This is a stylistic
-    /// choice; this window deliberately limits the rate that blips update,
-    /// but if the blip is attached to another grid which is moving, that
-    /// blip will move smoothly, unlike the others. By converting the
-    /// coordinates, we are back in control of the blip movement.
-    /// </summary>
     private EntityCoordinates CoordinatesToLocal(EntityCoordinates refCoords)
     {
         if (NavMap.MapUid != null)
         {
             return _transformSystem.WithEntityId(refCoords, (EntityUid)NavMap.MapUid);
         }
-        else
-        {
-            return refCoords;
-        }
-    }
 
-    private void ClearOutDatedData()
-    {
-        SensorsTable.RemoveAllChildren();
-        NavMap.TrackedCoordinates.Clear();
-        NavMap.TrackedEntities.Clear();
-        NavMap.LocalizedNames.Clear();
+        return refCoords;
     }
 }
 
 public sealed class CrewMonitoringButton : Button
 {
     public int IndexInTable;
+    public string Department = string.Empty;
     public NetEntity SuitSensorUid;
     public EntityCoordinates? Coordinates;
 }

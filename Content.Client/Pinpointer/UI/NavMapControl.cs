@@ -78,6 +78,20 @@ public partial class NavMapControl : MapGridControl
     private Dictionary<Vector2i, Vector2i> _vertLines = new();
     private Dictionary<Vector2i, Vector2i> _vertLinesReversed = new();
 
+    private readonly Vector2[] _drawVertsBuffer = new Vector2[8];
+    private ValueList<Vector2> _drawLinesBuffer = new();
+    private ValueList<Vector2> _drawRectsBuffer = new();
+    private FontResource? _beaconFontResource;
+    private VectorFont? _cachedBeaconFont;
+    private int _cachedBeaconFontSize = -1;
+    private float _lastZoomWorldRange = float.NaN;
+    private bool _geometryValid;
+    private EntityUid? _lastGeometryMapUid;
+    private int _lastChunkRevision = -1;
+    private int _lastChunkCount = -1;
+    private int _lastFixtureCount = -1;
+    private GameTick _lastFixtureTick;
+
     // Components
     private NavMapComponent? _navMap;
     private MapGridComponent? _grid;
@@ -182,6 +196,7 @@ public partial class NavMapControl : MapGridControl
         EntManager.TryGetComponent(MapUid, out _physics);
         EntManager.TryGetComponent(MapUid, out _fixtures);
 
+        _geometryValid = false;
         UpdateNavMap();
     }
 
@@ -288,7 +303,11 @@ public partial class NavMapControl : MapGridControl
         _recenter.Disabled = DrawRecenter();
 
         // Update zoom text
-        _zoom.Text = Loc.GetString("navmap-zoom", ("value", $"{(DefaultDisplayedRange / WorldRange):0.0}"));
+        if (MathF.Abs(WorldRange - _lastZoomWorldRange) > 0.001f)
+        {
+            _lastZoomWorldRange = WorldRange;
+            _zoom.Text = Loc.GetString("navmap-zoom", ("value", $"{(DefaultDisplayedRange / WorldRange):0.0}"));
+        }
 
         // Update offset with physics local center
         var offset = Offset;
@@ -306,9 +325,9 @@ public partial class NavMapControl : MapGridControl
         }
 
         // Draw floor tiles
-        if (TilePolygons.Any())
+        if (TilePolygons.Count > 0)
         {
-            Span<Vector2> verts = new Vector2[8];
+            Span<Vector2> verts = _drawVertsBuffer;
 
             foreach (var (polygonVerts, polygonColor) in TilePolygons)
             {
@@ -339,27 +358,29 @@ public partial class NavMapControl : MapGridControl
         }
 
         // Draw map lines
-        if (TileLines.Any())
+        if (TileLines.Count > 0)
         {
-            var lines = new ValueList<Vector2>(TileLines.Count * 2);
+            _drawLinesBuffer.Clear();
+            _drawLinesBuffer.EnsureCapacity(TileLines.Count * 2);
 
             foreach (var (o, t) in TileLines)
             {
                 var origin = ScalePosition(o - offsetVec);
                 var terminus = ScalePosition(t - offsetVec);
 
-                lines.Add(origin);
-                lines.Add(terminus);
+                _drawLinesBuffer.Add(origin);
+                _drawLinesBuffer.Add(terminus);
             }
 
-            if (lines.Count > 0)
-                handle.DrawPrimitives(DrawPrimitiveTopology.LineList, lines.Span, wallsRGB);
+            if (_drawLinesBuffer.Count > 0)
+                handle.DrawPrimitives(DrawPrimitiveTopology.LineList, _drawLinesBuffer.Span, wallsRGB);
         }
 
         // Draw map rects
-        if (TileRects.Any())
+        if (TileRects.Count > 0)
         {
-            var rects = new ValueList<Vector2>(TileRects.Count * 8);
+            _drawRectsBuffer.Clear();
+            _drawRectsBuffer.EnsureCapacity(TileRects.Count * 8);
 
             foreach (var (lt, rb) in TileRects)
             {
@@ -369,18 +390,18 @@ public partial class NavMapControl : MapGridControl
                 var rightTop = new Vector2(rightBottom.X, leftTop.Y);
                 var leftBottom = new Vector2(leftTop.X, rightBottom.Y);
 
-                rects.Add(leftTop);
-                rects.Add(rightTop);
-                rects.Add(rightTop);
-                rects.Add(rightBottom);
-                rects.Add(rightBottom);
-                rects.Add(leftBottom);
-                rects.Add(leftBottom);
-                rects.Add(leftTop);
+                _drawRectsBuffer.Add(leftTop);
+                _drawRectsBuffer.Add(rightTop);
+                _drawRectsBuffer.Add(rightTop);
+                _drawRectsBuffer.Add(rightBottom);
+                _drawRectsBuffer.Add(rightBottom);
+                _drawRectsBuffer.Add(leftBottom);
+                _drawRectsBuffer.Add(leftBottom);
+                _drawRectsBuffer.Add(leftTop);
             }
 
-            if (rects.Count > 0)
-                handle.DrawPrimitives(DrawPrimitiveTopology.LineList, rects.Span, wallsRGB);
+            if (_drawRectsBuffer.Count > 0)
+                handle.DrawPrimitives(DrawPrimitiveTopology.LineList, _drawRectsBuffer.Span, wallsRGB);
         }
 
         // Invoke post wall drawing action
@@ -391,54 +412,70 @@ public partial class NavMapControl : MapGridControl
         var blinkFrequency = 1f / 1f;
         var lit = curTime.TotalSeconds % blinkFrequency > blinkFrequency / 2f;
 
+        var invWorldMatrix = TrackedCoordinates.Count > 0 || TrackedEntities.Count > 0
+            ? _transformSystem.GetInvWorldMatrix(Xform)
+            : Matrix3x2.Identity;
+
         // Tracked coordinates (simple dot, legacy)
-        foreach (var (coord, value) in TrackedCoordinates)
+        if (lit && TrackedCoordinates.Count > 0)
         {
-            if (lit && value.Visible)
+            var radius = float.Sqrt(MinimapScale) * 2f;
+            foreach (var (coord, value) in TrackedCoordinates)
             {
+                if (!value.Visible)
+                    continue;
+
                 var mapPos = _transformSystem.ToMapCoordinates(coord);
 
                 if (mapPos.MapId != MapId.Nullspace)
                 {
-                    var position = Vector2.Transform(mapPos.Position, _transformSystem.GetInvWorldMatrix(Xform)) - offset;
+                    var position = Vector2.Transform(mapPos.Position, invWorldMatrix) - offset;
                     position = ScalePosition(new Vector2(position.X, -position.Y));
 
-                    handle.DrawCircle(position, float.Sqrt(MinimapScale) * 2f, value.Color);
+                    handle.DrawCircle(position, radius, value.Color);
                 }
             }
         }
 
         // Tracked entities (can use a supplied sprite as a marker instead; should probably just replace TrackedCoordinates with this eventually)
-        foreach (var blip in TrackedEntities.Values)
+        if (TrackedEntities.Count > 0)
         {
-            if (blip.Blinks && !lit)
-                continue;
-
-            if (blip.Texture == null)
-                continue;
-
-            var mapPos = _transformSystem.ToMapCoordinates(blip.Coordinates);
-
-            if (mapPos.MapId != MapId.Nullspace)
+            var scalingCoefficient = MinmapScaleModifier * float.Sqrt(MinimapScale);
+            foreach (var blip in TrackedEntities.Values)
             {
-                var position = Vector2.Transform(mapPos.Position, _transformSystem.GetInvWorldMatrix(Xform)) - offset;
-                position = ScalePosition(new Vector2(position.X, -position.Y));
+                if (blip.Blinks && !lit)
+                    continue;
 
-                var scalingCoefficient = MinmapScaleModifier * float.Sqrt(MinimapScale);
-                var positionOffset = new Vector2(scalingCoefficient * blip.Scale * blip.Texture.Width, scalingCoefficient * blip.Scale * blip.Texture.Height);
+                if (blip.Texture == null)
+                    continue;
 
-                handle.DrawTextureRect(blip.Texture, new UIBox2(position - positionOffset, position + positionOffset), blip.Color);
+                var mapPos = _transformSystem.ToMapCoordinates(blip.Coordinates);
+
+                if (mapPos.MapId != MapId.Nullspace)
+                {
+                    var position = Vector2.Transform(mapPos.Position, invWorldMatrix) - offset;
+                    position = ScalePosition(new Vector2(position.X, -position.Y));
+
+                    var positionOffset = new Vector2(scalingCoefficient * blip.Scale * blip.Texture.Width, scalingCoefficient * blip.Scale * blip.Texture.Height);
+
+                    handle.DrawTextureRect(blip.Texture, new UIBox2(position - positionOffset, position + positionOffset), blip.Color);
+                }
             }
         }
 
         // Beacons
-        if (_beacons.Pressed)
+        if (_beacons.Pressed && _navMap.Beacons.Count > 0)
         {
             var rectBuffer = new Vector2(5f, 3f);
 
-            // Calculate font size for current zoom level
-            var fontSize = (int)Math.Round(1 / WorldRange * DefaultDisplayedRange * UIScale * _targetFontsize, 0);
-            var font = new VectorFont(_cache.GetResource<FontResource>("/Fonts/NotoSans/NotoSans-Bold.ttf"), fontSize);
+            var fontSize = Math.Max(1, (int)Math.Round(1 / WorldRange * DefaultDisplayedRange * UIScale * _targetFontsize, 0));
+            if (_cachedBeaconFont == null || _cachedBeaconFontSize != fontSize)
+            {
+                _beaconFontResource ??= _cache.GetResource<FontResource>("/Fonts/NotoSans/NotoSans-Bold.ttf");
+                _cachedBeaconFont = new VectorFont(_beaconFontResource, fontSize);
+                _cachedBeaconFontSize = fontSize;
+            }
+            var font = _cachedBeaconFont;
 
             foreach (var beacon in _navMap.Beacons.Values)
             {
@@ -467,6 +504,28 @@ public partial class NavMapControl : MapGridControl
 
     protected virtual void UpdateNavMap()
     {
+        var chunkRev = _navMap?.ChunkRevision ?? -1;
+        var chunkCount = _navMap?.Chunks.Count ?? -1;
+        var fixtureCount = _fixtures?.FixtureCount ?? -1;
+        var fixtureTick = _fixtures?.LastModifiedTick ?? GameTick.Zero;
+
+        if (_geometryValid
+            && _lastGeometryMapUid == MapUid
+            && _lastChunkRevision == chunkRev
+            && _lastChunkCount == chunkCount
+            && _lastFixtureCount == fixtureCount
+            && _lastFixtureTick == fixtureTick)
+        {
+            return;
+        }
+
+        _geometryValid = true;
+        _lastGeometryMapUid = MapUid;
+        _lastChunkRevision = chunkRev;
+        _lastChunkCount = chunkCount;
+        _lastFixtureCount = fixtureCount;
+        _lastFixtureTick = fixtureTick;
+
         // Clear stale values
         TilePolygons.Clear();
         TileLines.Clear();

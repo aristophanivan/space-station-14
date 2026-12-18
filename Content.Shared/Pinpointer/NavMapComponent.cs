@@ -22,6 +22,9 @@ public sealed partial class NavMapComponent : Component
     [ViewVariables]
     public Dictionary<Vector2i, NavMapChunk> Chunks = new();
 
+    [NonSerialized]
+    public int ChunkRevision;
+
     /// <summary>
     /// List of station beacons.
     /// </summary>
@@ -123,4 +126,3 @@ public enum NavMapChunkType : byte
     Wall = NavMapSystem.Directions,
     Airlock = 2 * NavMapSystem.Directions,
 }
-
