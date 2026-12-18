@@ -14,6 +14,9 @@ public sealed partial class MobThresholdsComponent : Component
     [DataField(required: true)]
     public SortedDictionary<FixedPoint2, MobState> Thresholds = new();
 
+    [NonSerialized]
+    public List<(FixedPoint2 Threshold, MobState State)>? CachedThresholds;
+
     [DataField]
     public bool TriggersAlerts = true;
 

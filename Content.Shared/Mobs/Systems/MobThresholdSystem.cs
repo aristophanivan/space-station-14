@@ -29,11 +29,42 @@ public sealed partial class MobThresholdSystem : EntitySystem
         SubscribeLocalEvent<MobThresholdsComponent, MobStateChangedEvent>(OnThresholdsMobState);
     }
 
+    private static List<(FixedPoint2 Threshold, MobState State)> GetCachedThresholds(MobThresholdsComponent component)
+    {
+        if (component.CachedThresholds is { } cached && cached.Count == component.Thresholds.Count)
+            return cached;
+
+        return RebuildThresholdCache(component);
+    }
+
+    private static List<(FixedPoint2 Threshold, MobState State)> RebuildThresholdCache(MobThresholdsComponent component)
+    {
+        var cached = component.CachedThresholds;
+        if (cached == null)
+        {
+            cached = new List<(FixedPoint2 Threshold, MobState State)>(component.Thresholds.Count);
+            component.CachedThresholds = cached;
+        }
+        else
+        {
+            cached.Clear();
+        }
+
+        foreach (var (threshold, state) in component.Thresholds)
+        {
+            cached.Add((threshold, state));
+        }
+
+        return cached;
+    }
+
     private void OnGetState(EntityUid uid, MobThresholdsComponent component, ref ComponentGetState args)
     {
-        var thresholds = new Dictionary<FixedPoint2, MobState>();
-        foreach (var (key, value) in component.Thresholds)
+        var cached = GetCachedThresholds(component);
+        var thresholds = new Dictionary<FixedPoint2, MobState>(cached.Count);
+        for (var i = 0; i < cached.Count; i++)
         {
+            var (key, value) = cached[i];
             thresholds.Add(key, value);
         }
         args.State = new MobThresholdsComponentState(thresholds,
@@ -48,6 +79,7 @@ public sealed partial class MobThresholdSystem : EntitySystem
         if (args.Current is not MobThresholdsComponentState state)
             return;
         component.Thresholds = new SortedDictionary<FixedPoint2, MobState>(state.UnsortedThresholds);
+        RebuildThresholdCache(component);
         component.TriggersAlerts = state.TriggersAlerts;
         component.AllowRevives = state.AllowRevives;
     }
@@ -73,8 +105,10 @@ public sealed partial class MobThresholdSystem : EntitySystem
             return false;
 
         MobState? min = null;
-        foreach (var state in thresholdsComponent.Thresholds.Values)
+        var cached = GetCachedThresholds(thresholdsComponent);
+        for (var i = 0; i < cached.Count; i++)
         {
+            var state = cached[i].State;
             if (state <= mobState)
                 continue;
 
@@ -99,12 +133,12 @@ public sealed partial class MobThresholdSystem : EntitySystem
         if (!Resolve(target, ref thresholdComponent))
             return FixedPoint2.Zero;
 
-        foreach (var pair in thresholdComponent.Thresholds)
+        var cached = GetCachedThresholds(thresholdComponent);
+        for (var i = 0; i < cached.Count; i++)
         {
-            if (pair.Value == mobState)
-            {
-                return pair.Key;
-            }
+            var pair = cached[i];
+            if (pair.State == mobState)
+                return pair.Threshold;
         }
 
         return FixedPoint2.Zero;
@@ -126,11 +160,13 @@ public sealed partial class MobThresholdSystem : EntitySystem
         if (!Resolve(target, ref thresholdComponent))
             return false;
 
-        foreach (var pair in thresholdComponent.Thresholds)
+        var cached = GetCachedThresholds(thresholdComponent);
+        for (var i = 0; i < cached.Count; i++)
         {
-            if (pair.Value == mobState)
+            var pair = cached[i];
+            if (pair.State == mobState)
             {
-                threshold = pair.Key;
+                threshold = pair.Threshold;
                 return true;
             }
         }
@@ -286,15 +322,15 @@ public sealed partial class MobThresholdSystem : EntitySystem
         if (!Resolve(target, ref threshold))
             return;
 
-        // create a duplicate dictionary so we don't modify while enumerating.
-        var thresholds = new Dictionary<FixedPoint2, MobState>(threshold.Thresholds);
-        foreach (var (damageThreshold, state) in thresholds)
+        var cached = GetCachedThresholds(threshold);
+        for (var i = 0; i < cached.Count; i++)
         {
-            if (state != mobState)
+            if (cached[i].State != mobState)
                 continue;
-            threshold.Thresholds.Remove(damageThreshold);
+            threshold.Thresholds.Remove(cached[i].Threshold);
         }
         threshold.Thresholds[damage] = mobState;
+        RebuildThresholdCache(threshold);
         Dirty(target, threshold);
         VerifyThresholds(target, threshold);
     }
@@ -336,9 +372,12 @@ public sealed partial class MobThresholdSystem : EntitySystem
     private void CheckThresholds(EntityUid target, MobStateComponent mobStateComponent,
         MobThresholdsComponent thresholdsComponent, DamageableComponent damageableComponent, EntityUid? origin = null)
     {
-        foreach (var (threshold, mobState) in thresholdsComponent.Thresholds.Reverse())
+        var cached = GetCachedThresholds(thresholdsComponent);
+        var totalDamage = _damageable.GetTotalDamage((target, damageableComponent));
+        for (var i = cached.Count - 1; i >= 0; i--)
         {
-            if (_damageable.GetTotalDamage((target, damageableComponent)) < threshold)
+            var (threshold, mobState) = cached[i];
+            if (totalDamage < threshold)
                 continue;
 
             TriggerThreshold(target, mobState, mobStateComponent, thresholdsComponent, origin);
@@ -419,6 +458,7 @@ public sealed partial class MobThresholdSystem : EntitySystem
 
     private void MobThresholdStartup(EntityUid target, MobThresholdsComponent thresholds, ComponentStartup args)
     {
+        RebuildThresholdCache(thresholds);
         if (!TryComp<MobStateComponent>(target, out var mobState) || !TryComp<DamageableComponent>(target, out var damageable))
             return;
         CheckThresholds(target, mobState, thresholds, damageable);

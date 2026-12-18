@@ -54,11 +54,13 @@ public sealed class EntityHealthBarOverlay : Overlay
         var rotation = args.Viewport.Eye?.Rotation ?? Angle.Zero;
         var xformQuery = _entManager.GetEntityQuery<TransformComponent>();
         var spriteQuery = _entManager.GetEntityQuery<SpriteComponent>();
+        var metaQuery = _entManager.GetEntityQuery<MetaDataComponent>();
+        var statusIconQuery = _entManager.GetEntityQuery<StatusIconComponent>();
 
-        const float scale = 1f;
-        var scaleMatrix = Matrix3Helpers.CreateScale(new Vector2(scale, scale));
         var rotationMatrix = Matrix3Helpers.CreateRotation(-rotation);
         _prototype.Resolve(StatusIcon, out var statusIcon);
+        var (viewer, isViewerGhost) = statusIcon != null ? _statusIconSystem.GetViewerContext() : (null, false);
+        const float invPpm = 1f / EyeManager.PixelsPerMeter;
 
         var query = _entManager.AllEntityQueryEnumerator<MobThresholdsComponent, MobStateComponent, DamageableComponent, InjurableComponent>();
         while (query.MoveNext(out var uid,
@@ -67,7 +69,7 @@ public sealed class EntityHealthBarOverlay : Overlay
             out var damageableComponent,
             out var injurableComponent))
         {
-            if (statusIcon != null && !_statusIconSystem.IsVisible((uid, _entManager.GetComponent<MetaDataComponent>(uid)), statusIcon))
+            if (injurableComponent.DamageContainer == null || !DamageContainers.Contains(injurableComponent.DamageContainer))
                 continue;
 
             // We want the stealth user to still be able to see his health bar himself
@@ -75,18 +77,21 @@ public sealed class EntityHealthBarOverlay : Overlay
                 xform.MapID != args.MapId)
                 continue;
 
-            if (injurableComponent.DamageContainer == null || !DamageContainers.Contains(injurableComponent.DamageContainer))
-                continue;
-
             if (!spriteQuery.TryGetComponent(uid, out var sprite))
                 continue;
 
             // we use the status icon component bounds if specified otherwise use sprite
-            var bounds = _entManager.GetComponentOrNull<StatusIconComponent>(uid)?.Bounds ?? _spriteSystem.GetLocalBounds(
-                (uid, sprite));
+            var bounds = statusIconQuery.TryGetComponent(uid, out var iconComp) && iconComp.Bounds is { } compBounds
+                ? compBounds
+                : _spriteSystem.GetLocalBounds((uid, sprite));
             var worldPos = _transform.GetWorldPosition(xform, xformQuery);
 
             if (!bounds.Translated(worldPos).Intersects(args.WorldAABB))
+                continue;
+
+            if (statusIcon != null &&
+                metaQuery.TryGetComponent(uid, out var meta) &&
+                !_statusIconSystem.IsVisible((uid, meta), statusIcon, viewer, isViewerGhost, spriteVisibleKnown: true, spriteVisible: sprite.Visible))
                 continue;
 
             // we are all progressing towards death every day
@@ -94,18 +99,15 @@ public sealed class EntityHealthBarOverlay : Overlay
             float severity = 1f - _severity.GetDamagePercent(
                     (uid, mobStateComponent, mobThresholdsComponent, damageableComponent), testState);
 
-            var worldPosition = _transform.GetWorldPosition(xform);
-            var worldMatrix = Matrix3Helpers.CreateTranslation(worldPosition);
-
-            var scaledWorld = Matrix3x2.Multiply(scaleMatrix, worldMatrix);
-            var matty = Matrix3x2.Multiply(rotationMatrix, scaledWorld);
+            var worldMatrix = Matrix3Helpers.CreateTranslation(worldPos);
+            var matty = Matrix3x2.Multiply(rotationMatrix, worldMatrix);
 
             handle.SetTransform(matty);
 
             var yOffset = bounds.Height * EyeManager.PixelsPerMeter / 2 - 3f;
             var widthOfMob = bounds.Width * EyeManager.PixelsPerMeter;
 
-            var position = new Vector2(sprite.Offset.X - widthOfMob / EyeManager.PixelsPerMeter / 2, sprite.Offset.Y + yOffset / EyeManager.PixelsPerMeter);
+            var position = new Vector2(sprite.Offset.X - widthOfMob * invPpm * 0.5f, sprite.Offset.Y + yOffset * invPpm);
             var color = GetProgressColor(severity, _mobStateSystem.IsCritical(uid, mobStateComponent));
 
             // Hardcoded width of the progress bar because it doesn't match the texture.
@@ -114,16 +116,19 @@ public sealed class EntityHealthBarOverlay : Overlay
 
             var xProgress = (endX - startX) * severity + startX;
 
-            var boxBackground = new Box2(new Vector2(startX, 0f) / EyeManager.PixelsPerMeter, new Vector2(endX, 3f) / EyeManager.PixelsPerMeter);
-            boxBackground = boxBackground.Translated(position);
+            var startXM = startX * invPpm;
+            var endXM = endX * invPpm;
+            var xProgressM = xProgress * invPpm;
+            var h2M = 2f * invPpm;
+            var h3M = 3f * invPpm;
+
+            var boxBackground = new Box2(startXM, 0f, endXM, h3M).Translated(position);
             handle.DrawRect(boxBackground, Black.WithAlpha(192));
 
-            var boxMain = new Box2(new Vector2(startX, 0f) / EyeManager.PixelsPerMeter, new Vector2(xProgress, 3f) / EyeManager.PixelsPerMeter);
-            boxMain = boxMain.Translated(position);
+            var boxMain = new Box2(startXM, 0f, xProgressM, h3M).Translated(position);
             handle.DrawRect(boxMain, color);
 
-            var pixelDarken = new Box2(new Vector2(startX, 2f) / EyeManager.PixelsPerMeter, new Vector2(xProgress, 3f) / EyeManager.PixelsPerMeter);
-            pixelDarken = pixelDarken.Translated(position);
+            var pixelDarken = new Box2(startXM, h2M, xProgressM, h3M).Translated(position);
             handle.DrawRect(pixelDarken, Black.WithAlpha(128));
         }
     }

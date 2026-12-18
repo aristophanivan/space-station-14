@@ -55,15 +55,26 @@ public sealed partial class StatusIconSystem : SharedStatusIconSystem
     public List<StatusIconData> GetStatusIcons(EntityUid uid, MetaDataComponent? meta = null)
     {
         var list = new List<StatusIconData>();
+        GetStatusIcons(uid, list, meta);
+        return list;
+    }
+
+    public void GetStatusIcons(EntityUid uid, List<StatusIconData> list, MetaDataComponent? meta = null)
+    {
         if (!Resolve(uid, ref meta))
-            return list;
+            return;
 
         if (meta.EntityLifeStage >= EntityLifeStage.Terminating)
-            return list;
+            return;
 
         var ev = new GetStatusIconsEvent(list);
         RaiseLocalEvent(uid, ref ev);
-        return ev.StatusIcons;
+    }
+
+    internal (EntityUid? Viewer, bool IsGhost) GetViewerContext()
+    {
+        var viewer = _playerManager.LocalSession?.AttachedEntity;
+        return (viewer, viewer != null && HasComp<GhostComponent>(viewer));
     }
 
     /// <summary>
@@ -71,13 +82,23 @@ public sealed partial class StatusIconSystem : SharedStatusIconSystem
     /// </summary>
     public bool IsVisible(Entity<MetaDataComponent> ent, StatusIconData data)
     {
-        var viewer = _playerManager.LocalSession?.AttachedEntity;
+        var (viewer, isViewerGhost) = GetViewerContext();
+        return IsVisible(ent, data, viewer, isViewerGhost, spriteVisibleKnown: false, spriteVisible: true);
+    }
 
+    internal bool IsVisible(
+        Entity<MetaDataComponent> ent,
+        StatusIconData data,
+        EntityUid? viewer,
+        bool isViewerGhost,
+        bool spriteVisibleKnown,
+        bool spriteVisible)
+    {
         // Always show our icons to our entity
         if (viewer == ent.Owner)
             return true;
 
-        if (data.VisibleToGhosts && HasComp<GhostComponent>(viewer))
+        if (data.VisibleToGhosts && isViewerGhost)
             return true;
 
         if (data.HideInContainer && (ent.Comp.Flags & MetaDataFlags.InContainer) != 0)
@@ -86,8 +107,15 @@ public sealed partial class StatusIconSystem : SharedStatusIconSystem
         if (data.HideOnStealth && HasComp<InStealthComponent>(ent))
             return false;
 
-        if (TryComp<SpriteComponent>(ent, out var sprite) && !sprite.Visible)
+        if (spriteVisibleKnown)
+        {
+            if (!spriteVisible)
+                return false;
+        }
+        else if (TryComp<SpriteComponent>(ent, out var sprite) && !sprite.Visible)
+        {
             return false;
+        }
 
         if (data.ShowTo != null && !_entityWhitelist.IsValid(data.ShowTo, viewer))
             return false;

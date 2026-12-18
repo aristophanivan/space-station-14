@@ -22,6 +22,7 @@ public sealed partial class StatusIconOverlay : Overlay
     private readonly TransformSystem _transform;
     private readonly StatusIconSystem _statusIcon;
     private readonly ShaderInstance _unshadedShader;
+    private readonly List<StatusIconData> _iconBuffer = new();
 
     public override OverlaySpace Space => OverlaySpace.WorldSpaceBelowFOV;
 
@@ -42,8 +43,11 @@ public sealed partial class StatusIconOverlay : Overlay
         var eyeRot = args.Viewport.Eye?.Rotation ?? default;
 
         var xformQuery = _entity.GetEntityQuery<TransformComponent>();
-        var scaleMatrix = Matrix3Helpers.CreateScale(new Vector2(1, 1));
         var rotationMatrix = Matrix3Helpers.CreateRotation(-eyeRot);
+        var curTime = _timing.RealTime;
+        var (viewer, isViewerGhost) = _statusIcon.GetViewerContext();
+        const float invPpm = 1f / EyeManager.PixelsPerMeter;
+        bool? currentShaded = null;
 
         var query = _entity.AllEntityQueryEnumerator<StatusIconComponent, SpriteComponent, TransformComponent, MetaDataComponent>();
         while (query.MoveNext(out var uid, out var comp, out var sprite, out var xform, out var meta))
@@ -58,27 +62,32 @@ public sealed partial class StatusIconOverlay : Overlay
             if (!bounds.Translated(worldPos).Intersects(args.WorldAABB))
                 continue;
 
-            var icons = _statusIcon.GetStatusIcons(uid, meta);
-            if (icons.Count == 0)
+            _iconBuffer.Clear();
+            _statusIcon.GetStatusIcons(uid, _iconBuffer, meta);
+            if (_iconBuffer.Count == 0)
                 continue;
 
             var worldMatrix = Matrix3Helpers.CreateTranslation(worldPos);
-            var scaledWorld = Matrix3x2.Multiply(scaleMatrix, worldMatrix);
-            var matty = Matrix3x2.Multiply(rotationMatrix, scaledWorld);
+            var matty = Matrix3x2.Multiply(rotationMatrix, worldMatrix);
             handle.SetTransform(matty);
 
             var countL = 0;
             var countR = 0;
             var accOffsetL = 0;
             var accOffsetR = 0;
-            icons.Sort();
+            if (_iconBuffer.Count > 1)
+                _iconBuffer.Sort();
 
-            foreach (var proto in icons)
+            float spriteHeightPx = comp.Bounds == null ? bounds.Height * EyeManager.PixelsPerMeter : -1f;
+            var halfWidth = bounds.Width * 0.5f;
+            var halfHeight = bounds.Height * 0.5f;
+
+            for (var i = 0; i < _iconBuffer.Count; i++)
             {
-                if (!_statusIcon.IsVisible((uid, meta), proto))
+                var proto = _iconBuffer[i];
+                if (!_statusIcon.IsVisible((uid, meta), proto, viewer, isViewerGhost, spriteVisibleKnown: true, spriteVisible: true))
                     continue;
 
-                var curTime = _timing.RealTime;
                 var texture = _sprite.GetFrame(proto.Icon, curTime);
 
                 float yOffset;
@@ -88,44 +97,52 @@ public sealed partial class StatusIconOverlay : Overlay
                 // extra icons that don't fit are just cut off.
                 if (proto.LocationPreference == StatusIconLocationPreference.Fixed)
                 {
-                    yOffset = sprite.Offset.Y + bounds.Height / 2f - (float)proto.Offset / EyeManager.PixelsPerMeter;
-                    xOffset = sprite.Offset.X - bounds.Width / 2f + (float)proto.OffsetHorizontal / EyeManager.PixelsPerMeter;
-                }
-                else if (proto.LocationPreference == StatusIconLocationPreference.Left ||
-                         proto.LocationPreference == StatusIconLocationPreference.None && countL <= countR)
-                {
-                    if (accOffsetL + texture.Height > _sprite.GetLocalBounds((uid, sprite)).Height * EyeManager.PixelsPerMeter)
-                        continue;
-                    if (proto.Layer == StatusIconLayer.Base)
-                    {
-                        accOffsetL += texture.Height;
-                        countL++;
-                    }
-                    yOffset = sprite.Offset.Y + bounds.Height / 2f - (float)(accOffsetL - proto.Offset) / EyeManager.PixelsPerMeter;
-                    xOffset = sprite.Offset.X - bounds.Width / 2f + (float)proto.OffsetHorizontal / EyeManager.PixelsPerMeter;
-
+                    yOffset = sprite.Offset.Y + halfHeight - proto.Offset * invPpm;
+                    xOffset = sprite.Offset.X - halfWidth + proto.OffsetHorizontal * invPpm;
                 }
                 else
                 {
-                    if (accOffsetR + texture.Height > _sprite.GetLocalBounds((uid, sprite)).Height * EyeManager.PixelsPerMeter)
-                        continue;
-                    if (proto.Layer == StatusIconLayer.Base)
+                    if (spriteHeightPx < 0f)
+                        spriteHeightPx = _sprite.GetLocalBounds((uid, sprite)).Height * EyeManager.PixelsPerMeter;
+
+                    if (proto.LocationPreference == StatusIconLocationPreference.Left ||
+                        proto.LocationPreference == StatusIconLocationPreference.None && countL <= countR)
                     {
-                        accOffsetR += texture.Height;
-                        countR++;
+                        if (accOffsetL + texture.Height > spriteHeightPx)
+                            continue;
+                        if (proto.Layer == StatusIconLayer.Base)
+                        {
+                            accOffsetL += texture.Height;
+                            countL++;
+                        }
+                        yOffset = sprite.Offset.Y + halfHeight - (accOffsetL - proto.Offset) * invPpm;
+                        xOffset = sprite.Offset.X - halfWidth + proto.OffsetHorizontal * invPpm;
                     }
-                    yOffset = sprite.Offset.Y + bounds.Height / 2f - (float)(accOffsetR - proto.Offset) / EyeManager.PixelsPerMeter;
-                    xOffset = sprite.Offset.X + bounds.Width / 2f - (float)(texture.Width - proto.OffsetHorizontal) / EyeManager.PixelsPerMeter;
+                    else
+                    {
+                        if (accOffsetR + texture.Height > spriteHeightPx)
+                            continue;
+                        if (proto.Layer == StatusIconLayer.Base)
+                        {
+                            accOffsetR += texture.Height;
+                            countR++;
+                        }
+                        yOffset = sprite.Offset.Y + halfHeight - (accOffsetR - proto.Offset) * invPpm;
+                        xOffset = sprite.Offset.X + halfWidth - (texture.Width - proto.OffsetHorizontal) * invPpm;
+                    }
                 }
 
-                if (proto.IsShaded)
-                    handle.UseShader(null);
-                else
-                    handle.UseShader(_unshadedShader);
+                if (currentShaded != proto.IsShaded)
+                {
+                    handle.UseShader(proto.IsShaded ? null : _unshadedShader);
+                    currentShaded = proto.IsShaded;
+                }
 
-                var position = new Vector2(xOffset, yOffset);
-                handle.DrawTexture(texture, position);
+                handle.DrawTexture(texture, new Vector2(xOffset, yOffset));
             }
         }
+
+        if (currentShaded == false)
+            handle.UseShader(null);
     }
 }
