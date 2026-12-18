@@ -145,6 +145,12 @@ public sealed partial class GasTileFireOverlay : Overlay
                 state.drawHandle.UseShader(state.shader);
                 foreach (var chunk in comp.Chunks.Values)
                 {
+                    if ((chunk.GetRenderFlags() & GasOverlayChunkFlags.HasFire) == 0)
+                        continue;
+
+                    if (!chunk.Intersects(localBounds))
+                        continue;
+
                     var enumerator = new GasChunkEnumerator(chunk);
 
                     while (enumerator.MoveNext(out var gas))

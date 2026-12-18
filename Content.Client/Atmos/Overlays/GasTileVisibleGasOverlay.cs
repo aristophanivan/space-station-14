@@ -178,6 +178,12 @@ public sealed partial class GasTileVisibleGasOverlay : Overlay
                 state.drawHandle.UseShader(null);
                 foreach (var chunk in comp.Chunks.Values)
                 {
+                    if ((chunk.GetRenderFlags() & GasOverlayChunkFlags.HasVisibleGas) == 0)
+                        continue;
+
+                    if (!chunk.Intersects(localBounds))
+                        continue;
+
                     var enumerator = new GasChunkEnumerator(chunk);
 
                     while (enumerator.MoveNext(out var gas))

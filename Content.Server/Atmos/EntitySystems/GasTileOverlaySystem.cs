@@ -278,6 +278,7 @@ public sealed partial class GasTileOverlaySystem : SharedGasTileOverlaySystem
             return false;
 
         chunk.LastUpdate = _gameTiming.CurTick;
+        chunk.InvalidateRenderFlags();
         return true;
     }
 

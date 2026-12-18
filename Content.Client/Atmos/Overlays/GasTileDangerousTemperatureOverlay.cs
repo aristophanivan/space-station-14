@@ -28,6 +28,7 @@ public sealed partial class GasTileDangerousTemperatureOverlay : Overlay
 
     private readonly OverlayResourceCache<CachedResources> _resources = new();
     private List<Entity<MapGridComponent>> _grids = new();
+    private readonly List<(Entity<MapGridComponent> Grid, GasTileOverlayComponent Comp, Matrix3x2 Transform, Box2i LocalBounds)> _activeGrids = new();
 
     // Cache used to transform ThermalByte into Color for overlay
     private readonly Color[] _colorCache = new Color[256];
@@ -153,8 +154,50 @@ public sealed partial class GasTileDangerousTemperatureOverlay : Overlay
         if (_gasTileOverlay == null)
             return false;
 
-        var target = args.Viewport.RenderTarget;
+        var drawHandle = args.WorldHandle;
+        var worldBounds = args.WorldBounds;
+        var worldAABB = args.WorldAABB;
+        var mapId = args.MapId;
+        var worldToViewportLocal = args.Viewport.GetWorldToLocalMatrix();
 
+        _grids.Clear();
+        _activeGrids.Clear();
+        _mapSys.FindGridsIntersecting(mapId, worldAABB, ref _grids);
+
+        foreach (var grid in _grids)
+        {
+            if (!_overlayQuery.TryGetComponent(grid.Owner, out var comp) || comp.Chunks.Count == 0)
+                continue;
+
+            var (_, _, gridEntToWorld, worldToGridLocal) = _xformSys.GetWorldPositionRotationMatrixWithInv(grid.Owner);
+            var floatBounds = worldToGridLocal.TransformBox(worldBounds).Enlarged(grid.Comp.TileSize);
+            var localBounds = new Box2i(
+                (int)MathF.Floor(floatBounds.Left),
+                (int)MathF.Floor(floatBounds.Bottom),
+                (int)MathF.Ceiling(floatBounds.Right),
+                (int)MathF.Ceiling(floatBounds.Top));
+
+            var gridHasDangerousChunk = false;
+            foreach (var chunk in comp.Chunks.Values)
+            {
+                if ((chunk.GetRenderFlags() & GasOverlayChunkFlags.HasDangerousTemp) == 0)
+                    continue;
+
+                if (!chunk.Intersects(localBounds))
+                    continue;
+
+                gridHasDangerousChunk = true;
+                break;
+            }
+
+            if (gridHasDangerousChunk)
+                _activeGrids.Add((grid, comp, gridEntToWorld * worldToViewportLocal, localBounds));
+        }
+
+        if (_activeGrids.Count == 0)
+            return false;
+
+        var target = args.Viewport.RenderTarget;
         var res = _resources.GetForViewport(args.Viewport, static _ => new CachedResources());
         if (res.TemperatureTarget is null || res.TemperatureTarget.Texture.Size != target.Size)
         {
@@ -165,41 +208,24 @@ public sealed partial class GasTileDangerousTemperatureOverlay : Overlay
                 name: nameof(GasTileDangerousTemperatureOverlay));
         }
 
-        var drawHandle = args.WorldHandle;
-        var worldBounds = args.WorldBounds;
-        var worldAABB = args.WorldAABB;
-        var mapId = args.MapId;
-        var worldToViewportLocal = args.Viewport.GetWorldToLocalMatrix();
-
         drawHandle.RenderInRenderTarget(res.TemperatureTarget,
             () =>
             {
-                _grids.Clear();
-                _mapSys.FindGridsIntersecting(mapId, worldAABB, ref _grids);
-
-                foreach (var grid in _grids)
+                foreach (var (grid, comp, gridEntToViewportLocal, localBounds) in _activeGrids)
                 {
-                    if (!_overlayQuery.TryGetComponent(grid.Owner, out var comp))
-                        continue;
-
                     var gridTileSizeVec = grid.Comp.TileSizeVector;
                     var gridTileCenterVec = grid.Comp.TileSizeHalfVector;
-                    var gridEntToWorld = _xformSys.GetWorldMatrix(grid.Owner);
-                    var gridEntToViewportLocal = gridEntToWorld * worldToViewportLocal;
 
                     drawHandle.SetTransform(gridEntToViewportLocal);
 
-                    var worldToGridLocal = _xformSys.GetInvWorldMatrix(grid.Owner);
-                    var floatBounds = worldToGridLocal.TransformBox(worldBounds).Enlarged(grid.Comp.TileSize);
-
-                    var localBounds = new Box2i(
-                        (int)MathF.Floor(floatBounds.Left),
-                        (int)MathF.Floor(floatBounds.Bottom),
-                        (int)MathF.Ceiling(floatBounds.Right),
-                        (int)MathF.Ceiling(floatBounds.Top));
-
                     foreach (var chunk in comp.Chunks.Values)
                     {
+                        if ((chunk.GetRenderFlags() & GasOverlayChunkFlags.HasDangerousTemp) == 0)
+                            continue;
+
+                        if (!chunk.Intersects(localBounds))
+                            continue;
+
                         var enumerator = new GasChunkEnumerator(chunk);
                         while (enumerator.MoveNext(out var tileGas))
                         {

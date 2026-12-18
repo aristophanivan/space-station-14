@@ -1,3 +1,4 @@
+using System.Numerics;
 using Content.Client.Atmos.EntitySystems;
 using Content.Client.Graphics;
 using Content.Client.Resources;
@@ -37,11 +38,13 @@ public sealed partial class GasTileHeatBlurOverlay : Overlay
 
     private readonly SharedMapSystem _maps;
     private readonly SharedTransformSystem _xformSys;
+    private readonly ShaderInstance _unshadedShader;
     private readonly ShaderInstance _shader;
 
     private readonly Texture _noiseTexture;
     private readonly Texture _heatGradientTexture;
     private List<Entity<MapGridComponent>> _intersectingGrids = new();
+    private readonly List<(Entity<MapGridComponent> Grid, GasTileOverlayComponent Comp, Matrix3x2 Transform, Box2i LocalBounds)> _activeGrids = new();
     private readonly OverlayResourceCache<CachedResources> _resources = new();
 
     // Overlay settings
@@ -71,6 +74,7 @@ public sealed partial class GasTileHeatBlurOverlay : Overlay
         _noiseTexture = _resourceCache.GetTexture("/Textures/Effects/HeatBlur/perlin_noise.png");
         _heatGradientTexture = _resourceCache.GetTexture("/Textures/Effects/HeatBlur/soft_circle.png");
 
+        _unshadedShader = _proto.Index(UnshadedShader).Instance();
         _shader = _proto.Index(HeatOverlayShader).InstanceUnique();
         _configManager.OnValueChanged(CCVars.DisableHeatDistortion, SetReducedMotion, invokeImmediately: true);
     }
@@ -87,8 +91,50 @@ public sealed partial class GasTileHeatBlurOverlay : Overlay
         if (args.MapId == MapId.Nullspace)
             return false;
 
-        var res = _resources.GetForViewport(args.Viewport, static _ => new CachedResources());
+        var overlayQuery = _entManager.GetEntityQuery<GasTileOverlayComponent>();
+        var mapId = args.MapId;
+        var worldAABB = args.WorldAABB;
+        var worldBounds = args.WorldBounds;
+        var worldToViewportLocal = args.Viewport.GetWorldToLocalMatrix();
 
+        _intersectingGrids.Clear();
+        _activeGrids.Clear();
+        _maps.FindGridsIntersecting(mapId, worldAABB, ref _intersectingGrids);
+
+        foreach (var grid in _intersectingGrids)
+        {
+            if (!overlayQuery.TryGetComponent(grid.Owner, out var comp) || comp.Chunks.Count == 0)
+                continue;
+
+            var (_, _, gridEntToWorld, worldToGridLocal) = _xformSys.GetWorldPositionRotationMatrixWithInv(grid.Owner);
+            var floatBounds = worldToGridLocal.TransformBox(worldBounds).Enlarged(grid.Comp.TileSize);
+            var localBounds = new Box2i(
+                (int)MathF.Floor(floatBounds.Left),
+                (int)MathF.Floor(floatBounds.Bottom),
+                (int)MathF.Ceiling(floatBounds.Right),
+                (int)MathF.Ceiling(floatBounds.Top));
+
+            var gridHasHotChunk = false;
+            foreach (var chunk in comp.Chunks.Values)
+            {
+                if ((chunk.GetRenderFlags() & GasOverlayChunkFlags.HasHeatBlur) == 0)
+                    continue;
+
+                if (!chunk.Intersects(localBounds))
+                    continue;
+
+                gridHasHotChunk = true;
+                break;
+            }
+
+            if (gridHasHotChunk)
+                _activeGrids.Add((grid, comp, gridEntToWorld * worldToViewportLocal, localBounds));
+        }
+
+        if (_activeGrids.Count == 0)
+            return false;
+
+        var res = _resources.GetForViewport(args.Viewport, static _ => new CachedResources());
         var target = args.Viewport.RenderTarget;
 
         // Probably the resolution of the game window changed, remake the textures.
@@ -101,49 +147,29 @@ public sealed partial class GasTileHeatBlurOverlay : Overlay
                 name: nameof(GasTileHeatBlurOverlaySystem));
         }
 
-        var overlayQuery = _entManager.GetEntityQuery<GasTileOverlayComponent>();
-
-        args.WorldHandle.UseShader(_proto.Index(UnshadedShader).Instance());
-
-        var mapId = args.MapId;
-        var worldAABB = args.WorldAABB;
-        var worldBounds = args.WorldBounds;
         var worldHandle = args.WorldHandle;
-        var worldToViewportLocal = args.Viewport.GetWorldToLocalMatrix();
+        worldHandle.UseShader(_unshadedShader);
 
-        // If there is no distortion after checking all visible tiles, we can bail early
         var anyDistortion = false;
 
         // We're rendering in the context of the heat target texture, which will encode data as to where and how strong
         // the heat distortion will be
-        args.WorldHandle.RenderInRenderTarget(res.HeatTarget,
+        worldHandle.RenderInRenderTarget(res.HeatTarget,
             () =>
             {
-                _intersectingGrids.Clear();
-                _maps.FindGridsIntersecting(mapId, worldAABB, ref _intersectingGrids);
-                foreach (var grid in _intersectingGrids)
+                foreach (var (grid, comp, gridEntToViewportLocal, localBounds) in _activeGrids)
                 {
-                    if (!overlayQuery.TryGetComponent(grid.Owner, out var comp))
-                        continue;
-
-                    var (_, _, gridEntToWorld, worldToGridLocal) = _xformSys.GetWorldPositionRotationMatrixWithInv(grid.Owner);
-                    var gridEntToViewportLocal = gridEntToWorld * worldToViewportLocal;
-
                     // Draw commands (like DrawRect) will be using grid coordinates from here
                     worldHandle.SetTransform(gridEntToViewportLocal);
 
-                    // We only care about tiles that fit in these bounds
-                    var floatBounds = worldToGridLocal.TransformBox(worldBounds).Enlarged(grid.Comp.TileSize);
-
-                    var localBounds = new Box2i(
-                        (int)MathF.Floor(floatBounds.Left),
-                        (int)MathF.Floor(floatBounds.Bottom),
-                        (int)MathF.Ceiling(floatBounds.Right),
-                        (int)MathF.Ceiling(floatBounds.Top));
-
-                    // for each tile and its gas --->
                     foreach (var chunk in comp.Chunks.Values)
                     {
+                        if ((chunk.GetRenderFlags() & GasOverlayChunkFlags.HasHeatBlur) == 0)
+                            continue;
+
+                        if (!chunk.Intersects(localBounds))
+                            continue;
+
                         var enumerator = new GasChunkEnumerator(chunk);
 
                         while (enumerator.MoveNext(out var tileGas))
