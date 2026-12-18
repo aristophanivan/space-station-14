@@ -36,51 +36,43 @@ uniform highp float light_whitepoint; // = 1.0;
 
 void fragment() {
 	highp vec4 col = zTexture(UV);
-	highp vec2 ps = TEXTURE_PIXEL_SIZE;
+	// Clyde inlines fragment() before writing gl_FragColor, so avoid early return.
+	if (col.a >= 0.01) {
+		COLOR = col;
+	} else {
+		highp vec2 ps = TEXTURE_PIXEL_SIZE;
 
-	// Width in screen-space terms
-	highp float width = outline_width;
-	highp float a;
-	highp float maxa = col.a;
-	highp float mina = col.a;
+		// Width in screen-space terms
+		highp float width = outline_width;
+		highp float maxa = col.a;
 
-	// note: these bypass zTexture because only alpha is queried.
-	a = texture2D(TEXTURE, UV + vec2(0.0, -width)*ps).a;
-	maxa = max(a, maxa);
-	mina = min(a, mina);
+		// note: these bypass zTexture because only alpha is queried.
+		maxa = max(texture2D(TEXTURE, UV + vec2(0.0, -width) * ps).a, maxa);
+		maxa = max(texture2D(TEXTURE, UV + vec2(-width, -width) * ps).a, maxa);
+		maxa = max(texture2D(TEXTURE, UV + vec2(0.0, width) * ps).a, maxa);
+		maxa = max(texture2D(TEXTURE, UV + vec2(width, -width) * ps).a, maxa);
+		maxa = max(texture2D(TEXTURE, UV + vec2(-width, 0.0) * ps).a, maxa);
+		maxa = max(texture2D(TEXTURE, UV + vec2(-width, width) * ps).a, maxa);
+		maxa = max(texture2D(TEXTURE, UV + vec2(width, 0.0) * ps).a, maxa);
+		maxa = max(texture2D(TEXTURE, UV + vec2(width, width) * ps).a, maxa);
 
-    a = texture2D(TEXTURE, UV + vec2(-width, -width)*ps).a;
-    maxa = max(a, maxa);
-    mina = min(a, mina);
+		highp float outlineAmount = max(maxa - col.a, 0.0);
+		if (outlineAmount <= 0.0) {
+			COLOR = vec4(0.0);
+		} else {
+			lowp float sampledLight = 1.0;
+			if (!outline_fullbright) {
+				highp float luma = zGrayscale_BT601(lightSample.rgb);
+				if (light_gamma != 1.0) {
+					luma = pow(luma * light_whitepoint, light_gamma) / light_whitepoint;
+				}
+				sampledLight = clamp(luma * light_boost, 0.0, 1.0);
+			}
 
-	a = texture2D(TEXTURE, UV + vec2(0.0, width)*ps).a;
-	maxa = max(a, maxa);
-	mina = min(a, mina);
+			highp float outlineAlpha = outline_color.a * sampledLight * outlineAmount;
+			COLOR = vec4(outline_color.rgb * outlineAlpha, outlineAlpha);
+		}
+	}
 
-    a = texture2D(TEXTURE, UV + vec2(width, -width)*ps).a;
-    maxa = max(a, maxa);
-    mina = min(a, mina);
-
-	a = texture2D(TEXTURE, UV + vec2(-width,0.0)*ps).a;
-	maxa = max(a, maxa);
-	mina = min(a, mina);
-
-    a = texture2D(TEXTURE, UV + vec2(-width, width)*ps).a;
-    maxa = max(a, maxa);
-    mina = min(a, mina);
-
-	a = texture2D(TEXTURE, UV + vec2(width, 0.0)*ps).a;
-	maxa = max(a, maxa);
-	mina = min(a, mina);
-
-	a = texture2D(TEXTURE, UV + vec2(width, width)*ps).a;
-	maxa = max(a, maxa);
-	mina = min(a, mina);
-
-	lowp float sampledLight = outline_fullbright ? 1.0 : clamp( (pow( zGrayscale_BT601(lightSample.rgb) * light_whitepoint, light_gamma) / light_whitepoint ) * light_boost, 0.0, 1.0);
-	highp float outlineAmount = max(maxa - col.a, 0.0);
-	highp float outlineAlpha = outline_color.a * sampledLight * outlineAmount;
-	highp vec4 outline = vec4(outline_color.rgb * outlineAlpha, outlineAlpha);
-	COLOR = mix(outline, col, step(0.01, col.a));
 	lightSample = vec3(1.0);
 }
